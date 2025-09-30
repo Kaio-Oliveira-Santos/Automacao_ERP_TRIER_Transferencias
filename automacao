@@ -1,0 +1,487 @@
+# -*- coding: utf-8 -*-
+"""
+Batch runner de transferências por loja.
+Entrada: lista de dicionários com chaves: loja_origem, loja_destino, nome_arquivo
+Saídas por task: resumo TXT, itens_sucesso.csv, itens_falharam.csv
+Saída agregada: resumo_agregado.txt
+Ajuste XPATHs/credenciais conforme seu ambiente.
+"""
+import os
+import time
+import logging
+import pandas as pd
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import NoSuchElementException, TimeoutException, WebDriverException
+
+# ---------------- CONFIG ----------------
+URL_TRIER = "URLDOSITE.COM"
+LOGIN_TRIER = input("Informe o usuário para acesso: \n")
+SENHA_TRIER = input("Informe a senha para acesso: \n")
+CREDENTIALS = {"login": LOGIN_TRIER, "senha":SENHA_TRIER}
+OUTPUT_DIR = "batch_results"
+SCREENSHOTS_DIR = os.path.join(OUTPUT_DIR, "screenshots")
+PLANILHA_BASE_DIR = "."  # onde estarão os arquivos Excel (ou caminho absoluto)
+PAGE_LOAD_TIMEOUT = 30
+IMPLICIT_WAIT = 1
+ELEMENT_TIMEOUT = 8
+MAX_SAVE_ATTEMPTS = 3
+
+# XPATHs (ajuste se sua página tiver diferenças)
+XPATH_CODIGO_LOGIN = '//*[@id="id_cod_usuario"]'
+XPATH_SENHA_LOGIN = '//*[@id="nom_senha"]'
+XPATH_BOTAO_LOGIN = '//*[@id="login"]'
+XPATH_USUARIO_AUT = '//*[@id="cod_usuario_bloqEntrada"]'
+XPATH_SENHA_AUT = '//*[@id="sen_usuario_bloq"]'
+XPATH_BOTAO_AUT = '//*[@id="btn_ok"]'
+XPATH_FILIAL_ORIGEM = '//*[@id="id_cod_filialEntrada"]'
+XPATH_FILIAL_DESTINO = '//*[@id="cod_fildestEntrada"]'
+XPATH_ABA_ITENS = '//*[@id="tabTabdhtmlgoodies_tabView1_1"]/a'
+XPATH_BOTAO_CONFIRMACAO = '//*[@id="btnOk"]'
+XPATH_CAMPO_CODIGO_ITEM = '//*[@id="cod_redbarraEntrada"]'
+XPATH_CAMPO_QTD_ITEM = '//*[@id="cadivend_qtd_produto"]'
+XPATH_BOTAO_SALVAR_ITEM = '//*[@id="saveItem"]'
+XPATH_BOTAO_FINALIZAR = '//*[@id="execfinalizar"]'
+XPATH_BOTAO_SIM = '//*[@id="bt_yes"]'
+XPATH_BT_IMPRIMIR = '//*[@id="bt_imprimir"]'
+XPATH_RUN_REPORT = '//*[@id="runReport"]'
+
+# Seletores de mensagens (ajuste conforme seu app)
+CSS_SELECTORS_ERROR = ".toast-error, .alert-danger, .mensagem-erro, .ui-state-error"
+CSS_SELECTORS_SUCCESS = ".toast-success, .alert-success, .mensagem-sucesso"
+
+# logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
+
+# ---------------- helpers ----------------
+def build_driver(headless=False):
+    opts = Options()
+    if headless:
+        opts.add_argument("--headless=new")
+    prefs = {"profile.managed_default_content_settings.images": 2}
+    opts.add_experimental_option("prefs", prefs)
+    opts.add_argument("--disable-extensions")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--log-level=3")
+    driver = webdriver.Chrome(options=opts)
+    driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
+    driver.implicitly_wait(IMPLICIT_WAIT)
+    return driver
+
+def ensure_dir(p):
+    if not os.path.exists(p):
+        os.makedirs(p)
+
+ensure_dir(OUTPUT_DIR)
+ensure_dir(SCREENSHOTS_DIR)
+
+def take_screenshot(driver, name_prefix):
+    try:
+        path = os.path.join(SCREENSHOTS_DIR, f"{name_prefix}_{int(time.time())}.png")
+        driver.save_screenshot(path)
+        logging.info("Screenshot salvo: %s", path)
+    except Exception as e:
+        logging.error("Erro ao salvar screenshot: %s", e)
+
+def wait_presence(driver, by, selector, timeout=ELEMENT_TIMEOUT):
+    return WebDriverWait(driver, timeout).until(EC.presence_of_element_located((by, selector)))
+
+def wait_clickable(driver, by, selector, timeout=ELEMENT_TIMEOUT):
+    return WebDriverWait(driver, timeout).until(EC.element_to_be_clickable((by, selector)))
+
+def find_elements_safe(driver, by, selector):
+    try:
+        return driver.find_elements(by, selector)
+    except Exception:
+        return []
+
+def safe_send_keys(elem, value, press_enter=False):
+    try:
+        elem.clear()
+    except Exception:
+        pass
+    elem.send_keys(str(value))
+    if press_enter:
+        elem.send_keys(Keys.ENTER)
+
+# ---------------- core (adaptado da versão que funcionou) ----------------
+def processa_transferencia(driver, df, url_trier, trier_login, trier_senha, loja_origem, loja_destino, task_tag="task"):
+    success = []
+    failed = []
+
+    logging.info("[%s] Abrindo URL", task_tag)
+    driver.get(url_trier)
+
+    # esperar carregamento básico
+    try:
+        WebDriverWait(driver, 10).until(lambda d: d.execute_script("return document.readyState") == "complete")
+    except Exception:
+        logging.debug("[%s] readyState não completou no timeout curto, seguindo por elementos", task_tag)
+
+    # login
+    try:
+        codigo_elem = wait_presence(driver, By.XPATH, XPATH_CODIGO_LOGIN, timeout=20)
+        senha_elem = wait_presence(driver, By.XPATH, XPATH_SENHA_LOGIN, timeout=20)
+        btn_login = wait_clickable(driver, By.XPATH, XPATH_BOTAO_LOGIN, timeout=20)
+        safe_send_keys(codigo_elem, trier_login)
+        safe_send_keys(senha_elem, trier_senha)
+        btn_login.click()
+        logging.info("[%s] Login enviado", task_tag)
+    except Exception:
+        logging.exception("[%s] erro localizando/executando login", task_tag)
+        take_screenshot(driver, f"{task_tag}_erro_login")
+        raise
+
+    # esperar pós-login: tentar identificar campo filial
+    for _ in range(30):
+        if find_elements_safe(driver, By.XPATH, XPATH_FILIAL_ORIGEM):
+            break
+        time.sleep(0.25)
+
+    # autenticação secundária opcional
+    try:
+        if find_elements_safe(driver, By.XPATH, XPATH_USUARIO_AUT):
+            u = wait_presence(driver, By.XPATH, XPATH_USUARIO_AUT, timeout=8)
+            s = wait_presence(driver, By.XPATH, XPATH_SENHA_AUT, timeout=8)
+            b = wait_clickable(driver, By.XPATH, XPATH_BOTAO_AUT, timeout=8)
+            safe_send_keys(u, trier_login)
+            safe_send_keys(s, trier_senha)
+            b.click()
+            logging.info("[%s] Autenticação secundária executada", task_tag)
+    except Exception:
+        logging.debug("[%s] autenticação secundária ausente ou falhou; prosseguindo", task_tag)
+
+        # filiais e aba itens
+    try:
+        fil_or = wait_clickable(driver, By.XPATH, XPATH_FILIAL_ORIGEM, timeout=20)
+        fil_dest = wait_presence(driver, By.XPATH, XPATH_FILIAL_DESTINO, timeout=20)
+        aba_itens = wait_presence(driver, By.XPATH, XPATH_ABA_ITENS, timeout=20)
+    except Exception:
+        logging.exception("[%s] não localizou campos de filial/aba", task_tag)
+        take_screenshot(driver, f"{task_tag}_erro_filiais")
+        raise
+
+    safe_send_keys(fil_or, loja_origem, press_enter=True)
+    time.sleep(0.6)
+    safe_send_keys(fil_dest, loja_destino, press_enter=True)
+    time.sleep(0.6)
+
+    try:
+        if find_elements_safe(driver, By.XPATH, XPATH_BOTAO_CONFIRMACAO):
+            wait_clickable(driver, By.XPATH, XPATH_BOTAO_CONFIRMACAO, timeout=5).click()
+            time.sleep(0.6)
+    except Exception:
+        logging.debug("[%s] botão confirmação ausente ou não clicável", task_tag)
+
+    try:
+        # ⬇️ Evita erro de clique interceptado
+        driver.execute_script("arguments[0].scrollIntoView(true);", aba_itens)
+        time.sleep(0.3)
+        driver.execute_script("arguments[0].click();", aba_itens)
+        time.sleep(0.6)
+
+        # Verifica se a aba foi ativada corretamente
+        campo_codigo = WebDriverWait(driver, 8).until(
+            lambda d: d.find_element(By.XPATH, XPATH_CAMPO_CODIGO_ITEM).is_displayed()
+        )
+        campo_qtd = WebDriverWait(driver, 8).until(
+            lambda d: d.find_element(By.XPATH, XPATH_CAMPO_QTD_ITEM).is_displayed()
+        )
+        logging.info("[%s] Campos de lançamento localizados com sucesso", task_tag)
+
+    except Exception:
+        logging.error("[%s] Falha ao ativar aba de itens ou localizar campos", task_tag)
+        take_screenshot(driver, f"{task_tag}_erro_campos_aba2")
+        raise
+
+    time.sleep(0.4)
+
+    # iterar itens
+    for index, row in df.iterrows():
+        codigo_val = row.get("codigo") or row.get("Código reduzido") or row.get("Código")
+        qtd_val = row.get("quantidade_transferencia") or row.get("quantidade") or row.get("Qtd. Vendida") or 0
+        descricao = str(row.get("descricao") or row.get("Descrição") or "")[:200]
+
+        # validar qtd
+        try:
+            if pd.isna(qtd_val) or int(qtd_val) == 0:
+                logging.warning("[%s] Linha %s: qtd inválida (%s). Pulando.", task_tag, index, qtd_val)
+                failed.append({"linha": index, "codigo": codigo_val, "quantidade": qtd_val, "descricao": descricao, "motivo": "quantidade inválida"})
+                continue
+        except Exception:
+            logging.warning("[%s] Linha %s: erro validação qtd (%s). Pulando.", task_tag, index, qtd_val)
+            failed.append({"linha": index, "codigo": codigo_val, "quantidade": qtd_val, "descricao": descricao, "motivo": "erro conversão qtd"})
+            continue
+
+        logging.info("[%s] Processando linha %s codigo %s", task_tag, index, codigo_val)
+
+        # contagem inicial de linhas (fallback)
+        try:
+            initial_count = len(driver.find_elements(By.XPATH, "//table//tbody/tr"))
+        except Exception:
+            initial_count = None
+
+        included = False
+        last_error_text = None
+        motivo_confirmacao = None
+
+        for attempt in range(1, MAX_SAVE_ATTEMPTS + 1):
+            try:
+                campo_codigo = wait_presence(driver, By.XPATH, XPATH_CAMPO_CODIGO_ITEM, timeout=6)
+                safe_send_keys(campo_codigo, codigo_val, press_enter=True)
+                time.sleep(0.25)
+
+                campo_qtd = wait_presence(driver, By.XPATH, XPATH_CAMPO_QTD_ITEM, timeout=6)
+                qtd_val_int = int(qtd_val)
+                qtd_lancada = None
+
+                for tentativa_qtd in range(qtd_val_int, 0, -1):
+                    try:
+                        campo_codigo = wait_presence(driver, By.XPATH, XPATH_CAMPO_CODIGO_ITEM, timeout=6)
+                        campo_codigo_valor = campo_codigo.get_attribute("value")
+
+                        if not campo_codigo_valor or campo_codigo_valor.strip() != str(codigo_val):
+                            safe_send_keys(campo_codigo, codigo_val, press_enter=True)
+                            time.sleep(0.25)
+
+                        campo_qtd = wait_presence(driver, By.XPATH, XPATH_CAMPO_QTD_ITEM, timeout=6)
+                        campo_qtd.clear()
+                        campo_qtd.send_keys(str(tentativa_qtd))
+                        campo_qtd.send_keys(Keys.ENTER)
+                        time.sleep(0.25)
+
+                        btn_salvar = wait_clickable(driver, By.XPATH, XPATH_BOTAO_SALVAR_ITEM, timeout=6)
+                        btn_salvar.click()
+
+                        # confirmação robusta
+                        try:
+                            WebDriverWait(driver, 6).until(
+                                lambda d: len(d.find_elements(By.XPATH, f"//table//tr[td[contains(normalize-space(.), '{str(codigo_val)}')]]")) > 0
+                            )
+                            qtd_lancada = tentativa_qtd
+                            motivo_confirmacao = "confirmado tabela"
+                            break
+                        except Exception:
+                            errs = find_elements_safe(driver, By.CSS_SELECTOR, CSS_SELECTORS_ERROR)
+                            if errs:
+                                texts = [e.text.strip() for e in errs if e.text.strip()]
+                                last_error_text = "; ".join(texts) if texts else "mensagem de erro sem texto"
+                                motivo_confirmacao = f"erro sistema: {last_error_text}"
+                            else:
+                                if initial_count is not None:
+                                    current_count = len(driver.find_elements(By.XPATH, "//table//tbody/tr"))
+                                    if current_count > initial_count:
+                                        qtd_lancada = tentativa_qtd
+                                        motivo_confirmacao = "confirmado por contagem"
+                                        break
+                                    else:
+                                        motivo_confirmacao = "não confirmado"
+                                else:
+                                    motivo_confirmacao = "não confirmado sem contagem inicial"
+
+                        logging.warning("[%s] Tentativa com %d unidades falhou (linha %s codigo %s): %s", task_tag, tentativa_qtd, index, codigo_val, motivo_confirmacao)
+                        driver.find_element(By.XPATH, XPATH_CAMPO_CODIGO_ITEM).clear()
+                        time.sleep(0.4)
+
+                    except Exception:
+                        logging.exception("[%s] Erro ao tentar %d unidades (linha %s)", task_tag, tentativa_qtd, index)
+                        take_screenshot(driver, f"{task_tag}_erro_item_{index}_qtd{tentativa_qtd}")
+                        time.sleep(0.5)
+
+                if qtd_lancada:
+                    logging.info("[%s] Incluído produto %s (linha %s) tentativa %s motivo=%s", task_tag, codigo_val, index, attempt, motivo_confirmacao)
+                    success.append({
+                        "linha": index,
+                        "codigo": codigo_val,
+                        "quantidade": qtd_lancada,
+                        "descricao": descricao,
+                        "motivo": motivo_confirmacao
+                    })
+                    break
+                else:
+                    logging.warning("[%s] Tentativa %s não confirmou inclusão (linha %s codigo %s): %s", task_tag, attempt, index, codigo_val, motivo_confirmacao)
+                    try:
+                        driver.find_element(By.XPATH, XPATH_CAMPO_CODIGO_ITEM).clear()
+                    except Exception:
+                        pass
+                    time.sleep(0.4)
+            except Exception:
+                logging.exception("[%s] Erro inesperado na tentativa %s para linha %s", task_tag, attempt, index)
+                take_screenshot(driver, f"{task_tag}_erro_item_{index}_tent{attempt}")
+                time.sleep(0.5)
+        if not qtd_lancada:
+            final_motivo = last_error_text or motivo_confirmacao or "produto sem estoque ou ignorado"
+            logging.error("[%s] Produto %s não foi incluído (linha %s): %s", task_tag, codigo_val, index, final_motivo)
+            take_screenshot(driver, f"{task_tag}_falha_linha{index}")
+            failed.append({
+                "linha": index,
+                "codigo": codigo_val,
+                "quantidade": int(qtd_val) if pd.notna(qtd_val) else 0,
+                "descricao": descricao,
+                "motivo": final_motivo
+            })
+    if failed:
+        logging.warning("[%s] %d itens falharam no lançamento", task_tag, len(failed))
+        for item in failed:
+            logging.warning("[%s] Falha: linha %d | código %s | qtd %s | motivo: %s",
+                            task_tag, item["linha"], item["codigo"], item["quantidade"], item["motivo"])
+        df_falhas = pd.DataFrame(failed)
+        nome_arquivo_falhas = f"falhas_{task_tag}.csv"
+        df_falhas.to_csv(nome_arquivo_falhas, index=False, encoding="utf-8-sig")
+        logging.info("[%s] Arquivo de falhas salvo em: %s", task_tag, nome_arquivo_falhas)
+
+
+    # finalizar
+    try:
+        if find_elements_safe(driver, By.XPATH, XPATH_BOTAO_FINALIZAR):
+            wait_clickable(driver, By.XPATH, XPATH_BOTAO_FINALIZAR, timeout=6).click()
+            time.sleep(0.4)
+            if find_elements_safe(driver, By.XPATH, XPATH_BOTAO_SIM):
+                wait_clickable(driver, By.XPATH, XPATH_BOTAO_SIM, timeout=6).click()
+                time.sleep(0.4)
+    except Exception:
+        logging.exception("[%s] Erro ao finalizar (seguindo).", task_tag)
+        take_screenshot(driver, f"{task_tag}_erro_finalizar")
+
+    # gerar relatório/impressão (opcional)
+    try:
+        if find_elements_safe(driver, By.XPATH, XPATH_BT_IMPRIMIR):
+            wait_clickable(driver, By.XPATH, XPATH_BT_IMPRIMIR, timeout=6).click()
+            time.sleep(0.4)
+            if find_elements_safe(driver, By.XPATH, XPATH_RUN_REPORT):
+                wait_clickable(driver, By.XPATH, XPATH_RUN_REPORT, timeout=6).click()
+                time.sleep(0.4)
+    except Exception:
+        logging.exception("[%s] Erro ao gerar relatório (seguindo).", task_tag)
+
+    # salvar arquivos por task
+    base_safe = f"{os.path.splitext(os.path.basename(str(df.attrs.get('source', 'planilha'))))[0]}_{loja_origem}_to_{loja_destino}"
+    # se df veio de arquivo, sobrepor base_safe com nome do arquivo (tratamos abaixo)
+    try:
+        base_safe = f"{os.path.splitext(os.path.basename(str(df._metadata[0] if hasattr(df, '_metadata') and df._metadata else 'planilha')))[0]}_{loja_origem}_to_{loja_destino}"
+    except Exception:
+        base_safe = f"task_{loja_origem}_to_{loja_destino}"
+
+    # preferir nome do arquivo vindo do atributo 'file_name' se setado externamente
+    try:
+        if hasattr(df, "file_name"):
+            base_safe = f"{os.path.splitext(os.path.basename(df.file_name))[0]}_{loja_origem}_to_{loja_destino}"
+    except Exception:
+        pass
+
+    # escrita direta dos CSVs
+    ts_prefix = f"{int(time.time())}"
+    if success:
+        pd.DataFrame(success).to_csv(os.path.join(OUTPUT_DIR, f"itens_sucesso_{base_safe}_{ts_prefix}.csv"), index=False, encoding="utf-8-sig")
+    if failed:
+        pd.DataFrame(failed).to_csv(os.path.join(OUTPUT_DIR, f"itens_falharam_{base_safe}_{ts_prefix}.csv"), index=False, encoding="utf-8-sig")
+
+    # resumo textual por task
+    resumo_lines = [
+        f"Task: {loja_origem} -> {loja_destino}",
+        f"Arquivo: {getattr(df, 'file_name', 'memoria')}",
+        f"Total processados: {len(success) + len(failed)}",
+        f"Sucesso: {len(success)}",
+        f"Falhas: {len(failed)}",
+        "",
+        "Itens com falha:"
+    ]
+    for f in failed:
+        resumo_lines.append(f"- linha {f.get('linha')} ; {f.get('codigo')} ; {f.get('descricao')} ; {f.get('motivo')}")
+    resumo_text = "\n".join(resumo_lines)
+    # salvar resumo por task
+    with open(os.path.join(OUTPUT_DIR, f"resumo_{base_safe}_{ts_prefix}.txt"), "w", encoding="utf-8") as fh:
+        fh.write(resumo_text)
+
+    return {"success": success, "failed": failed, "resumo": resumo_text, "task_tag": task_tag}
+
+# ---------------- batch runner ----------------
+def run_batch(tasks, driver_factory, credentials, base_url):
+    aggregate = {
+        "total_tasks": len(tasks),
+        "total_success_items": 0,
+        "total_failed_items": 0,
+        "tasks_results": []
+    }
+
+    for i, t in enumerate(tasks, start=1):
+        loja_origem = str(t["loja_origem"])
+        loja_destino = str(t["loja_destino"])
+        nome_arquivo = str(t["nome_arquivo"])
+        logging.info("Iniciando task %d/%d : %s -> %s file=%s", i, len(tasks), loja_origem, loja_destino, nome_arquivo)
+
+        # carregar planilha
+        path = os.path.join(PLANILHA_BASE_DIR, nome_arquivo if nome_arquivo.lower().endswith(".xlsx") else f"{nome_arquivo}.xlsx")
+        if not os.path.exists(path):
+            logging.error("Arquivo não encontrado: %s", path)
+            aggregate["tasks_results"].append({"error": f"arquivo não encontrado: {path}", "nome_arquivo": nome_arquivo, "loja_origem": loja_origem, "loja_destino": loja_destino})
+            continue
+
+        try:
+            df = pd.read_excel(path)
+            # anota nome do arquivo no DataFrame para relatórios
+            setattr(df, "file_name", path)
+        except Exception:
+            logging.exception("Falha ao ler planilha %s", path)
+            aggregate["tasks_results"].append({"error": f"falha ler planilha: {path}", "nome_arquivo": nome_arquivo, "loja_origem": loja_origem, "loja_destino": loja_destino})
+            continue
+
+        driver = None
+        try:
+            driver = driver_factory(headless=True)
+            res = processa_transferencia(driver=driver, df=df, url_trier=base_url, trier_login=credentials["login"], trier_senha=credentials["senha"], loja_origem=loja_origem, loja_destino=loja_destino, task_tag=f"task{i}")
+            aggregate["tasks_results"].append({"nome_arquivo": nome_arquivo, "loja_origem": loja_origem, "loja_destino": loja_destino, "success": len(res["success"]), "failed": len(res["failed"]), "resumo_file": None})
+            aggregate["total_success_items"] += len(res["success"])
+            aggregate["total_failed_items"] += len(res["failed"])
+        except Exception:
+            logging.exception("Erro na task %s -> %s arquivo=%s", loja_origem, loja_destino, path)
+            aggregate["tasks_results"].append({"error": "erro execução", "nome_arquivo": nome_arquivo, "loja_origem": loja_origem, "loja_destino": loja_destino})
+        finally:
+            if driver:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+        time.sleep(0.8)
+
+    # salvar resumo agregado
+    lines = [
+        "======= RESUMO AGREGADO =======",
+        f"Total tasks: {aggregate['total_tasks']}",
+        f"Total itens com sucesso: {aggregate['total_success_items']}",
+        f"Total itens com falha: {aggregate['total_failed_items']}",
+        "",
+        "Detalhe por task:"
+    ]
+    for t in aggregate["tasks_results"]:
+        if "error" in t:
+            lines.append(f"- arquivo={t.get('nome_arquivo')} {t.get('loja_origem')}->{t.get('loja_destino')} : ERROR {t.get('error')}")
+        else:
+            lines.append(f"- arquivo={t.get('nome_arquivo')} {t.get('loja_origem')}->{t.get('loja_destino')} : success={t.get('success')} failed={t.get('failed')}")
+    agg_text = "\n".join(lines)
+    agg_path = os.path.join(OUTPUT_DIR, "resumo_agregado.txt")
+    with open(agg_path, "w", encoding="utf-8") as fh:
+        fh.write(agg_text)
+    logging.info("Batch finalizado. Resumo agregado salvo em: %s", agg_path)
+    logging.info("\n%s", agg_text)
+    return aggregate
+
+# ---------------- EXEMPLO DE USO ----------------
+if __name__ == "__main__":
+    # Defina suas tasks aqui (ou gere dinamicamente)
+  tasks = [
+    {"loja_origem": "001", "loja_destino": "002", "nome_arquivo": "transferencia_Loja001_Loja002.xlsx"},
+  ]
+
+
+    aggregate = run_batch(tasks, driver_factory=build_driver, credentials=CREDENTIALS, base_url=URL_TRIER)
+    print("Resumo agregado:")
+    print(aggregate)

@@ -1,0 +1,78 @@
+import pandas as pd
+
+# Carrega os dados da planilha de origem
+df = pd.read_excel("estoque_demanda.xlsx")
+
+# Lista para armazenar as sugestões de transferência
+sugestoes = []
+
+# Processa cada produto individualmente
+for codigo in df['codigo'].unique():
+    # Filtra os dados do produto atual
+    dados_produto = df[df['codigo'] == codigo].copy()
+
+    # Loop principal: continua enquanto houver excesso e necessidade
+    while True:
+        # Atualiza dinamicamente os campos de necessidade e excesso
+        dados_produto['necessidade'] = dados_produto['Demanda trimestral'] - dados_produto['estoque_atual']
+        dados_produto['excesso'] = dados_produto['estoque_atual'] - dados_produto['Demanda trimestral']
+
+        # Lojas com excesso e demanda == 0 → podem ser origem
+        lojas_origem = dados_produto[
+            (dados_produto['excesso'] > 0) & (dados_produto['Demanda trimestral'] == 0)
+        ].sort_values(by='excesso', ascending=False)
+
+        # Lojas com necessidade e demanda > 0 → podem ser destino
+        lojas_destino = dados_produto[
+            (dados_produto['necessidade'] > 0) & (dados_produto['Demanda trimestral'] > 0)
+        ].sort_values(by='necessidade', ascending=False)
+
+        # Se não houver mais lojas com excesso ou necessidade, encerra
+        if lojas_origem.empty or lojas_destino.empty:
+            break
+
+        # Processa cada loja origem com base nos dados atualizados
+        transferiu = False
+        for idx_origem in lojas_origem.index:
+            estoque_origem = dados_produto.at[idx_origem, 'estoque_atual']
+            excesso = dados_produto.at[idx_origem, 'excesso']
+            if excesso <= 0 or estoque_origem <= 0:
+                continue
+
+            # Processa cada loja destino com base nos dados atualizados
+            for idx_destino in lojas_destino.index:
+                necessidade = dados_produto.at[idx_destino, 'necessidade']
+                if necessidade <= 0:
+                    continue
+
+                # Define a quantidade a transferir
+                qtd_transferir = min(excesso, necessidade, estoque_origem)
+
+                if qtd_transferir <= 0:
+                    continue
+
+                # Registra a sugestão
+                sugestoes.append({
+                    'codigo': dados_produto.at[idx_origem, 'codigo'],
+                    'descrição': dados_produto.at[idx_origem, 'descrição'],
+                    'laboratório': dados_produto.at[idx_origem, 'laboratório'],
+                    'loja_origem': dados_produto.at[idx_origem, 'loja'],
+                    'loja_destino': dados_produto.at[idx_destino, 'loja'],
+                    'quantidade_transferencia': qtd_transferir
+                })
+
+                # Atualiza os estoques
+                dados_produto.at[idx_origem, 'estoque_atual'] -= qtd_transferir
+                dados_produto.at[idx_destino, 'estoque_atual'] += qtd_transferir
+
+                transferiu = True
+                break  # Após uma transferência, atualiza tudo
+
+            if transferiu:
+                break  # Sai para reprocessar estoques e demandas
+
+# Cria DataFrame com as sugestões
+df_sugestoes = pd.DataFrame(sugestoes)
+
+# Salva em Excel
+df_sugestoes.to_excel("sugestoes_transferencia.xlsx", index=False)
